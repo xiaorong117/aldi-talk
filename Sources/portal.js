@@ -133,7 +133,11 @@
       return {state: 'submitted'};
     }
     const result = dataCard(els);
-    if (!result) return {state: 'loading'};
+    if (!result) {
+      const domestic = els.filter(e => /^Inland$/iu.test(ownText(e) || label(e)));
+      const values = els.filter(e => e.matches('h1,h2,h3,h4,h5,h6,[role="heading"]') && usage(label(e)));
+      return {state: 'loading', diagnostic: `visibility=${document.visibilityState} viewport=${innerWidth}x${innerHeight} domestic=${domestic.length}/${domestic.filter(visible).length} amounts=${values.length}/${values.filter(visible).length}`};
+    }
     const buttons = topup(els, result.card);
     if (action === 'open' && !opened && !submitted && result.amount.gb !== null &&
         result.amount.gb < 1 && buttons.length === 1 && !els.some(e => e.matches(dialogs) && visible(e))) {

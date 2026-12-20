@@ -15,6 +15,7 @@ struct Reading: Decodable {
     let display: String?
     let gb: Double?
     let eligible: Bool?
+    let diagnostic: String?
 }
 
 @MainActor
@@ -22,12 +23,16 @@ func makeWebView(persistent: Bool = true, monitor: Bool = true) -> WKWebView {
     let cfg = WKWebViewConfiguration()
     cfg.websiteDataStore = persistent ? .default() : .nonPersistent()
     if monitor {
+        if #available(macOS 14.0, *) {
+            // The account page populates its balance asynchronously after navigation.
+            cfg.preferences.inactiveSchedulingPolicy = .none
+        }
         let file = Bundle.main.url(forResource: "portal", withExtension: "js")!
         let js = try! String(contentsOf: file, encoding: .utf8)
         cfg.userContentController.addUserScript(WKUserScript(
             source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
     }
-    let web = WKWebView(frame: .zero, configuration: cfg)
+    let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 735), configuration: cfg)
     web.allowsBackForwardNavigationGestures = false
     return web
 }
@@ -118,11 +123,29 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         portalWeb.uiDelegate = self
         window.contentView = portalWeb
         window.center()
-        // The worker never comes onscreen and is never the user's login window.
-        workerWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 735),
+        let viewport = NSRect(x: 0, y: 0, width: 900, height: 735)
+        // The real portal defers rendering when it considers the page hidden.
+        // Keep a one-pixel, click-through host for the full-size worker viewport.
+        let screen = NSScreen.main?.visibleFrame ?? viewport
+        workerWindow = NSWindow(contentRect: NSRect(x: screen.maxX - 2, y: screen.maxY - 2,
+                                                     width: 1, height: 1),
                                 styleMask: [.borderless], backing: .buffered, defer: false)
         workerWindow.isReleasedWhenClosed = false
-        workerWindow.contentView = web
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        host.wantsLayer = true
+        host.layer?.masksToBounds = true
+        web.autoresizingMask = []
+        web.frame = viewport
+        host.addSubview(web)
+        workerWindow.contentView = host
+        workerWindow.isOpaque = false
+        workerWindow.backgroundColor = .clear
+        workerWindow.alphaValue = 0.05
+        workerWindow.hasShadow = false
+        workerWindow.ignoresMouseEvents = true
+        workerWindow.level = .statusBar
+        workerWindow.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
+        workerWindow.orderFrontRegardless()
         web.navigationDelegate = self
 
         status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
@@ -254,11 +277,13 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
 
     private func retrySlowly(_ text: String) {
         autoBusy = false
+        log.notice("Background check did not complete: \(text, privacy: .public)")
         set(paused ? "paused" : "error", paused ? "监控已暂停" : text)
         scheduleNext(90)
     }
 
     private func loginNeeded() {
+        log.notice("Background check needs a website login")
         set("login", "请在官方门户登录")
         if !loginAlerted {
             notify("ALDI TALK 登录已过期", "点击通知，重新登录后会继续监控。", id: "aldi-login")
@@ -283,6 +308,10 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
                 if attempt < 12 {
                     self.schedule(1.25) { [weak self] in self?.poll(id, attempt: attempt + 1) }
                 } else {
+                    let host = self.web.url?.host ?? "unloaded"
+                    let route = self.web.url?.path.hasPrefix("/portal/auth/uebersicht") == true ? "overview" : "other"
+                    let detail = r?.diagnostic ?? r?.state ?? "no script response"
+                    self.log.notice("Background probe: host=\(host, privacy: .public) route=\(route, privacy: .public) \(detail, privacy: .public)")
                     self.retrySlowly("暂未读到境内流量，请打开门户查看")
                 }
             }

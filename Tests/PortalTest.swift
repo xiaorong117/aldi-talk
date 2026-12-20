@@ -137,7 +137,7 @@ let automaticFixture = """
 <main>
   <div class="carousel">
     <section>
-      <h3 id="domestic">906 MB</h3>
+      <h3 id="domestic">…</h3>
       <button>Inland</button>
       <button id="booking">+1 GB</button>
     </section>
@@ -146,6 +146,7 @@ let automaticFixture = """
 </main>
 <script>
 window.bookingClicks = 0;
+setTimeout(() => { document.querySelector('#domestic').textContent = '906 MB'; }, 1400);
 document.querySelector('#booking').onclick = () => {
     window.bookingClicks++;
     setTimeout(() => {
