@@ -21,6 +21,8 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                  disabled: true, modal: "", next: "ok"),
         Scenario(name: "Shadow DOM; free 1 GB; no second click", amount: "750 MB", unit: "750 MB",
                  disabled: false, modal: "1 GB kostenlos hinzubuchen", next: "submitted"),
+        Scenario(name: "Direct booking raises balance without modal or second click", amount: "906 MB",
+                 unit: "906 MB", disabled: false, modal: "", next: "noDialog"),
         Scenario(name: "A positive price blocks confirmation", amount: "0,60 GB", unit: "0.60 GB",
                  disabled: false, modal: "1 GB – 4,99 €", next: "unverified"),
         Scenario(name: "Ambiguous confirmation is refused", amount: "0,25 GB", unit: "0.25 GB",
@@ -69,6 +71,10 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         window.opens = 0; window.confirms = 0;
         btn.querySelector('button').onclick = () => {
           window.opens++;
+          if (\(s.next == "noDialog")) {
+            card.querySelector('h3').textContent = '1,9 GB';
+            return;
+          }
           const dialog = document.createElement('dialog');
           dialog.innerHTML = '<h2>\(s.modal)</h2><button id="accept">Jetzt buchen</button>';
           document.body.append(dialog);
@@ -95,15 +101,21 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             require(reading?.display == s.unit, "wrong reading")
             require(reading?.eligible == !s.disabled, "wrong eligibility")
             inspect(web, "open", fixture: true) { [self] action in
-                require(action?.state == (s.disabled ? "ok" : "opened"), "unexpected open")
+                require(action?.state == (s.disabled ? "notOpened" : "opened"), "unexpected open")
                 inspect(web, "confirm", fixture: true) { [self] confirm in
                     require(confirm?.state == (s.disabled ? "unverified" : s.next), "unexpected confirmation")
                     inspect(web, "confirm", fixture: true) { [self] second in
-                        require(second?.state == "unverified", "second confirmation allowed")
-                        web.evaluateJavaScript("[window.opens, window.confirms]") { [self] value, _ in
-                            let clicks = value as? [Int]
-                            require(clicks == [s.disabled ? 0 : 1, s.next == "submitted" ? 1 : 0], "unexpected click count")
-                            finish()
+                        require(second?.state == (s.next == "noDialog" ? "noDialog" : "unverified"), "second confirmation allowed")
+                        inspect(web, "open", fixture: true) { [self] retry in
+                            require(retry?.state == "notOpened", "second booking allowed")
+                            inspect(web, "read", fixture: true) { [self] after in
+                                require(after?.display == (s.next == "noDialog" ? "1.9 GB" : s.unit), "post-click data mismatch")
+                                web.evaluateJavaScript("[window.opens, window.confirms]") { [self] value, _ in
+                                    let clicks = value as? [Int]
+                                    require(clicks == [s.disabled ? 0 : 1, s.next == "submitted" ? 1 : 0], "unexpected click count")
+                                    finish()
+                                }
+                            }
                         }
                     }
                 }

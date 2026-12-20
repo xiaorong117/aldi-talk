@@ -54,7 +54,9 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     private let activity = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let lastItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let renewItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let renewalHistoryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private lazy var refreshItem = command("立即刷新", #selector(refreshNow), "r")
+    private lazy var hidePortalItem = command("收起门户，继续后台监控", #selector(hidePortal))
     private lazy var pauseItem = command("暂停监控", #selector(togglePause))
     private lazy var autoItem = command("自动续免费 1 GB", #selector(toggleAuto))
     private lazy var warnItem = command("登录失效时通知我", #selector(toggleNotifications))
@@ -93,10 +95,11 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         status.menu = menu
         menu.autoenablesItems = false
-        [headline, activity, lastItem, renewItem].forEach { $0.isEnabled = false; menu.addItem($0) }
+        [headline, activity, lastItem, renewItem, renewalHistoryItem].forEach { $0.isEnabled = false; menu.addItem($0) }
         menu.addItem(.separator())
         menu.addItem(refreshItem)
         menu.addItem(command("打开门户 / 登录…", #selector(showPortal), "o"))
+        menu.addItem(hidePortalItem)
         menu.addItem(pauseItem)
         menu.addItem(.separator())
         [autoItem, warnItem, startupItem].forEach { menu.addItem($0) }
@@ -140,11 +143,26 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         if let review = autoReview {
             renewItem.title = review
         } else if verification != nil {
-            renewItem.title = "已提交续流量请求，正在核对"
-        } else if let last = defaults.object(forKey: "lastRenewal") as? Date {
-            renewItem.title = "上次确认续流量：" + last.formatted(date: .abbreviated, time: .shortened)
+            renewItem.title = "自动续：等待官网确认到账"
+        } else if !automatic {
+            renewItem.title = "自动续：已关闭"
+        } else if state == "login" {
+            renewItem.title = "自动续：等待登录"
+        } else if paused {
+            renewItem.title = "自动续：随监控暂停"
+        } else if window.isVisible {
+            renewItem.title = "自动续：收起门户后继续"
+        } else if let gb = reading?.gb {
+            if gb >= 1 { renewItem.title = "自动续：等待流量低于 1 GB" }
+            else if reading?.eligible != true { renewItem.title = "自动续：等待官网 +1 GB 按钮可用" }
+            else { renewItem.title = "自动续：等待下一次检查" }
+        } else {
+            renewItem.title = "自动续：等待流量读数"
         }
-        renewItem.isHidden = autoReview == nil && verification == nil && defaults.object(forKey: "lastRenewal") == nil
+        let last = defaults.object(forKey: "lastRenewal") as? Date
+        renewalHistoryItem.isHidden = last == nil
+        renewalHistoryItem.title = last.map { "上次确认续流量：" + $0.formatted(date: .abbreviated, time: .shortened) } ?? ""
+        hidePortalItem.isHidden = !window.isVisible
         refreshItem.isEnabled = !autoBusy
         pauseItem.title = paused ? "恢复监控" : "暂停监控"
         autoItem.state = automatic ? .on : .off
@@ -254,7 +272,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             scheduleNext((value.gb ?? 100) < 1.20 ? 25 : 120)
             return
         }
-        set(paused ? "paused" : "ready", paused ? "监控已暂停" : "流量监控中")
+        set(paused ? "paused" : "ready", paused ? "监控已暂停" : window.isVisible ? "门户打开 · 后台刷新暂缓" : "流量监控中")
         if automatic, !paused, !window.isVisible, !autoBusy, Date() >= holdUntil,
            let gb = value.gb, gb < 1, value.eligible == true {
             attemptRenewal(id, baseline: gb)
@@ -270,42 +288,58 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
 
     private func attemptRenewal(_ id: Int, baseline: Double) {
         autoBusy = true
+        // The first click can book 1 GB without a modal. Lock before sending it.
+        defaults.set(["baseline": baseline, "time": Date().timeIntervalSince1970], forKey: "verification")
         render()
         inspect(web, "open") { [weak self] result in
             guard let self, self.epoch == id, !self.sleeping else { return }
             if result?.state == "opened" {
-                self.schedule(0.8) { [weak self] in self?.confirm(id, baseline: baseline) }
-            } else {
+                self.schedule(0.9) { [weak self] in self?.followRenewal(id) }
+            } else if result?.state == "notOpened" || result?.state == "loading" {
+                defaults.removeObject(forKey: "verification") // The page explicitly reported no click.
                 self.autoBusy = false
                 self.scheduleNext(25)
                 self.render()
+            } else {
+                // Script execution may have overlapped a reload or process interruption.
+                self.checkRenewalReading(id)
             }
         }
     }
 
-    private func confirm(_ id: Int, baseline: Double, attempt: Int = 0) {
+    private func followRenewal(_ id: Int, attempt: Int = 0) {
         guard epoch == id, !sleeping else { return }
         guard automatic, !paused, !window.isVisible else {
-            stopAuto("自动续已暂停，请查看官网")
+            checkRenewalReading(id)
             return
         }
-        // Persist uncertainty before a click can happen, including a crash or network interruption.
-        defaults.set(["baseline": baseline, "time": Date().timeIntervalSince1970], forKey: "verification")
         inspect(web, "confirm") { [weak self] response in
             guard let self, self.epoch == id, !self.sleeping else { return }
             if response?.state == "submitted" {
-                self.autoBusy = false
-                self.set("working", "已提交，等待官网更新…")
-                self.scheduleNext(18)
-            } else if response?.state == "unverified" {
-                defaults.removeObject(forKey: "verification") // JS explicitly reported no click.
-                if attempt < 5 {
-                    self.schedule(0.65) { [weak self] in self?.confirm(id, baseline: baseline, attempt: attempt + 1) }
+                self.checkRenewalReading(id)
+            } else if response?.state == "noDialog" || response?.state == "unverified" {
+                if attempt < 4 {
+                    self.schedule(0.65) { [weak self] in self?.followRenewal(id, attempt: attempt + 1) }
+                } else if response?.state == "unverified" {
+                    self.stopAuto("确认框未明确显示免费 1 GB，请检查官网")
                 } else {
-                    self.stopAuto("未识别到免费 1 GB 确认框")
+                    self.checkRenewalReading(id)
                 }
             } else {
-                self.stopAuto("续流量操作结果待核对")
+                self.checkRenewalReading(id)
+            }
+        }
+    }
+
+    private func checkRenewalReading(_ id: Int) {
+        autoBusy = false
+        set("working", "正在核对续流量是否到账…")
+        inspect(web, "read") { [weak self] result in
+            guard let self, self.epoch == id, !self.sleeping else { return }
+            if let result, result.state == "ok" {
+                self.use(result, id: id)
+            } else {
+                self.scheduleNext(15)
             }
         }
     }
@@ -330,6 +364,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         if web.url == nil && !web.isLoading { refresh(force: true) }
+        else { render() }
     }
 
     @objc private func togglePause() {
@@ -354,7 +389,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         }
         let alert = NSAlert()
         alert.messageText = "开启自动续免费 1 GB？"
-        alert.informativeText = "请先关闭 Edge 中这张卡的自动续脚本。此应用只会在德国境内流量低于 1 GB 且官网明确显示免费时尝试续流量。"
+        alert.informativeText = "请先关闭 Edge 中这张卡的自动续脚本。德国境内流量低于 1 GB 时，应用会点官网套餐内的免费 +1 GB 按钮，并检查是否到账。如果官网弹出确认框，只会确认明确标为免费的订单。"
         alert.addButton(withTitle: "开启")
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
@@ -435,9 +470,14 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         else { scheduleNext(2) }
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        sender.orderOut(nil)
+    @objc private func hidePortal() {
+        window.orderOut(nil)
         if state != "login" { scheduleNext(2) }
+        render()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hidePortal()
         return false
     }
 

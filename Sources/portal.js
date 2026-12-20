@@ -124,6 +124,8 @@
     const els = all();
     if (action === 'confirm') {
       if (!opened || submitted) return {state: 'unverified'};
+      // The portal can book directly; absence of a dialog is not a failure.
+      if (!els.some(e => e.matches(dialogs) && visible(e))) return {state: 'noDialog'};
       const buttons = confirmation(els);
       if (buttons.length !== 1) return {state: 'unverified'};
       submitted = true;
@@ -139,6 +141,7 @@
       buttons[0].click();
       return {state: 'opened'};
     }
+    if (action === 'open') return {state: 'notOpened'};
     return {state: 'ok', ...result.amount, eligible: buttons.length === 1};
   };
 })();
