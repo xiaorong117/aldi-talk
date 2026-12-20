@@ -146,8 +146,8 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         workerWindow.hasShadow = false
         workerWindow.ignoresMouseEvents = true
         workerWindow.level = .statusBar
-        workerWindow.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .fullScreenAuxiliary]
-        workerWindow.orderFrontRegardless()
+        workerWindow.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        positionWorker()
         web.navigationDelegate = self
 
         status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
@@ -176,6 +176,9 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(recheckScreen), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(recheckScreen),
+                                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
         UNUserNotificationCenter.current().delegate = self
 
         if paused { set("paused", "监控已暂停") }
@@ -201,6 +204,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         case "login": status.button?.title = "ALDI 登录"
         case "paused": status.button?.title = "ALDI 暂停"
         case "review": status.button?.title = "ALDI 检查"
+        case "working" where summary == "正在检查官网…": status.button?.title = "ALDI 刷新…"
         default: status.button?.title = "ALDI " + (amount.map { nowFresh ? $0 : "~\($0)" } ?? "…")
         }
         status.button?.toolTip = summary
@@ -266,20 +270,30 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             portal.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     }
 
+    private func positionWorker() {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let bounds = screen.visibleFrame
+        let origin = NSPoint(x: bounds.minX + 8, y: bounds.maxY - 8)
+        if workerWindow.frame.origin != origin { workerWindow.setFrameOrigin(origin) }
+        workerWindow.orderFrontRegardless()
+    }
+
     private func refresh(force: Bool = false) {
         guard !sleeping, !autoBusy, force || !paused else { return }
-        guard !web.isLoading else { return }
+        positionWorker()
         invalidateWork()
         if let fixture {
             pendingNavigation = web.loadHTMLString(fixture, baseURL: nil)
             return
         }
         set("working", "正在检查官网…")
+        // A new top-level load supersedes the older navigation, even while WebKit
+        // is still loading a subresource. Epoch checks discard the older callbacks.
         pendingNavigation = web.load(overviewRequest())
         let id = epoch
-        deadline = Timer.scheduledTimer(withTimeInterval: 28, repeats: false) { [weak self] _ in
+        deadline = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.epoch == id, self.web.isLoading else { return }
+                guard let self, self.epoch == id else { return }
                 self.invalidateWork()
                 self.web.stopLoading()
                 self.retrySlowly("官网响应较慢")
@@ -289,6 +303,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     private func retrySlowly(_ text: String) {
+        invalidateWork()
         autoBusy = false
         log.notice("Background check did not complete: \(text, privacy: .public)")
         set(paused ? "paused" : "error", paused ? "监控已暂停" : text)
@@ -296,6 +311,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     private func loginNeeded() {
+        deadline?.invalidate()
         log.notice("Background check needs a website login")
         set("login", "请在官方门户登录")
         if !loginAlerted {
@@ -332,6 +348,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     private func use(_ value: Reading, id: Int) {
+        deadline?.invalidate()
         reading = value
         lastChecked = Date()
         loginAlerted = false
@@ -454,8 +471,13 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     @objc private func refreshNow() {
-        if web.isLoading { invalidateWork(); web.stopLoading() }
+        log.notice("User requested a refresh")
         refresh(force: true)
+    }
+
+    @objc private func recheckScreen() {
+        positionWorker()
+        if state == "error" { refresh() }
     }
 
     private func syncOpenOverview() {
@@ -656,7 +678,6 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             return
         }
         guard pendingNavigation === navigation else { return }
-        deadline?.invalidate()
         poll(epoch)
     }
 
