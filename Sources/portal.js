@@ -92,12 +92,27 @@
         return r.width > 15 && r.width < 150 && r.height > 15 && r.height < 150;
       })());
   }
+  function activeDialog(e) {
+    if (!e.matches(dialogs) || !visible(e)) return false;
+    // The portal mounts dialog hosts in the overview even when they are closed.
+    // A surviving layout box alone does not mean a modal is open.
+    const explicit = e.matches('dialog[open], [aria-modal="true"], [role="dialog"]') ||
+      ['open', 'opened'].some(name => e.hasAttribute(name) && e.getAttribute(name) !== 'false');
+    if (!explicit) return false;
+    const r = e.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 ||
+        r.x >= innerWidth || r.y >= innerHeight) return false;
+    for (let p = e; p; p = parent(p)) {
+      if (Number(getComputedStyle(p).opacity) === 0) return false;
+    }
+    return true;
+  }
   function dialogText(elements, box) {
     return normalize([label(box), ...elements.filter(e => within(e, box) && visible(e))
       .map(ownText)].join(' '));
   }
   function confirmation(elements) {
-    const boxes = elements.filter(e => e.matches(dialogs) && visible(e));
+    const boxes = elements.filter(activeDialog);
     const valid = [];
     for (const box of boxes) {
       const t = dialogText(elements, box);
@@ -113,7 +128,7 @@
   }
 
   function refreshSafe(elements) {
-    if (elements.some(e => e.matches(dialogs) && visible(e))) return false;
+    if (elements.some(activeDialog)) return false;
     let active = document.activeElement;
     while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
     return !active?.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
@@ -133,7 +148,7 @@
     if (action === 'confirm') {
       if (!opened || submitted) return {state: 'unverified'};
       // The portal can book directly; absence of a dialog is not a failure.
-      if (!els.some(e => e.matches(dialogs) && visible(e))) return {state: 'noDialog'};
+      if (!els.some(activeDialog)) return {state: 'noDialog'};
       const buttons = confirmation(els);
       if (buttons.length !== 1) return {state: 'unverified'};
       submitted = true;
@@ -147,13 +162,19 @@
       return {state: 'loading', diagnostic: `visibility=${document.visibilityState} viewport=${innerWidth}x${innerHeight} domestic=${domestic.length}/${domestic.filter(visible).length} amounts=${values.length}/${values.filter(visible).length}`};
     }
     const buttons = topup(els, result.card);
-    if (action === 'open' && !opened && !submitted && result.amount.gb !== null &&
-        result.amount.gb < 1 && buttons.length === 1 && !els.some(e => e.matches(dialogs) && visible(e))) {
+    const dialogOpen = els.some(activeDialog);
+    const ignoredShells = els.filter(e => e.matches(dialogs) && visible(e) && !activeDialog(e)).length;
+    if (action === 'open') {
+      if (opened || submitted) return {state: 'notOpened', diagnostic: 'already attempted in this page'};
+      if (result.amount.gb === null || result.amount.gb >= 1)
+        return {state: 'notOpened', diagnostic: 'above threshold'};
+      if (buttons.length !== 1) return {state: 'notOpened', diagnostic: 'no unique enabled button'};
+      if (dialogOpen) return {state: 'notOpened', diagnostic: 'dialog already open'};
       opened = true;
       buttons[0].click();
-      return {state: 'opened'};
+      return {state: 'opened', diagnostic: `ignoredInactiveDialogs=${ignoredShells}`};
     }
-    if (action === 'open') return {state: 'notOpened'};
-    return {state: 'ok', ...result.amount, eligible: buttons.length === 1, refreshSafe: refreshSafe(els)};
+    return {state: 'ok', ...result.amount, eligible: buttons.length === 1,
+      dialogOpen, refreshSafe: refreshSafe(els)};
   };
 })();

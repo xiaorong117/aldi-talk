@@ -27,6 +27,8 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                  disabled: false, modal: "1 GB – 4,99 €", next: "unverified"),
         Scenario(name: "Ambiguous confirmation is refused", amount: "0,25 GB", unit: "0.25 GB",
                  disabled: false, modal: "1 GB hinzubuchen", next: "unverified"),
+        Scenario(name: "An already open modal prevents the first click", amount: "302 MB", unit: "302 MB",
+                 disabled: false, modal: "", next: "blocked"),
         Scenario(name: "Generic euro amount is not a data reading", amount: "0,01 €", unit: "",
                  disabled: true, modal: "", next: "loading")
     ]
@@ -54,6 +56,8 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         section { margin: 20px; }
         </style>
         <main>
+          <one-modal style="display:block;width:60px;height:40px"></one-modal>
+          <div role="dialog" style="position:fixed;top:15px;left:15px;width:50px;height:50px;opacity:0"></div>
           <div class="carousel">
             <section id="germany"></section>
             <section><h3>16,8 GB</h3><button>Roaming EU</button></section>
@@ -69,6 +73,12 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         const btn = plus.attachShadow({mode:'open'});
         btn.innerHTML = '<button style="width:72px;height:34px"><slot></slot></button>';
         window.opens = 0; window.confirms = 0;
+        if (\(s.next == "blocked")) {
+          const blocker = document.createElement('dialog');
+          blocker.innerHTML = '<p>A preexisting portal dialog</p>';
+          document.body.append(blocker);
+          blocker.showModal();
+        }
         btn.querySelector('button').onclick = () => {
           window.opens++;
           if (\(s.next == "noDialog")) {
@@ -100,8 +110,18 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             require(reading?.state == "ok", "no data reading")
             require(reading?.display == s.unit, "wrong reading")
             require(reading?.eligible == !s.disabled, "wrong eligibility")
-            require(reading?.refreshSafe == true, "an idle overview could not refresh")
+            require(reading?.refreshSafe == (s.next != "blocked"), "overview refresh did not respect dialog state")
+            require(reading?.dialogOpen == (s.next == "blocked"), "incorrect dialog detection")
             inspect(web, "open", fixture: true) { [self] action in
+                if s.next == "blocked" {
+                    require(action?.state == "notOpened" && action?.diagnostic == "dialog already open",
+                            "an actual modal did not block the first click")
+                    web.evaluateJavaScript("window.opens") { [self] count, _ in
+                        require(count as? Int == 0, "button clicked through a dialog")
+                        finish()
+                    }
+                    return
+                }
                 require(action?.state == (s.disabled ? "notOpened" : "opened"), "unexpected open")
                 inspect(web, "confirm", fixture: true) { [self] confirm in
                     require(confirm?.state == (s.disabled ? "unverified" : s.next), "unexpected confirmation")
@@ -137,6 +157,7 @@ let automaticFixture = """
 <meta charset="utf-8">
 <style>button { width:80px; height:36px; }</style>
 <main>
+  <one-modal style="display:block;width:60px;height:40px"></one-modal>
   <div class="carousel">
     <section>
       <h3 id="domestic">…</h3>
@@ -148,11 +169,11 @@ let automaticFixture = """
 </main>
 <script>
 window.bookingClicks = 0;
-setTimeout(() => { document.querySelector('#domestic').textContent = '906 MB'; }, 1400);
+setTimeout(() => { document.querySelector('#domestic').textContent = '302 MB'; }, 1400);
 document.querySelector('#booking').onclick = () => {
     window.bookingClicks++;
     setTimeout(() => {
-        document.querySelector('#domestic').textContent = '1,9 GB';
+        document.querySelector('#domestic').textContent = '1,3 GB';
         document.querySelector('#booking').setAttribute('inverse', '');
     }, 75);
 };

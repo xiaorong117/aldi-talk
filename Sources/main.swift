@@ -17,6 +17,7 @@ struct Reading: Decodable {
     let eligible: Bool?
     let diagnostic: String?
     let refreshSafe: Bool?
+    let dialogOpen: Bool?
 }
 
 @MainActor
@@ -218,8 +219,10 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             renewItem.title = "自动续：随监控暂停"
         } else if let gb = reading?.gb {
             if gb >= 1 { renewItem.title = "自动续：等待流量低于 1 GB" }
+            else if reading?.dialogOpen == true { renewItem.title = "自动续：官网有弹窗，暂未点击" }
             else if reading?.eligible != true { renewItem.title = "自动续：等待官网 +1 GB 按钮可用" }
-            else { renewItem.title = "自动续：等待下一次检查" }
+            else if Date() < holdUntil { renewItem.title = "自动续：等待下一次检查" }
+            else { renewItem.title = "自动续：+1 GB 按钮已就绪" }
         } else {
             renewItem.title = "自动续：等待流量读数"
         }
@@ -342,6 +345,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             if let current = value.gb, current >= previous + 0.5 {
                 defaults.removeObject(forKey: "verification")
                 defaults.set(Date(), forKey: "lastRenewal")
+                log.notice("Automatic 1 GB top-up verified from the new official balance")
                 holdUntil = Date().addingTimeInterval(60)
                 autoReview = nil
                 notify("ALDI TALK 已续 1 GB", "当前德国境内剩余 \(value.display ?? "—")。", id: "aldi-renewed")
@@ -384,9 +388,12 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         render()
         scan("open") { [weak self] result in
             guard let self, self.epoch == id, !self.sleeping else { return }
+            let reason = result?.diagnostic ?? result?.state ?? "no response"
             if result?.state == "opened" {
+                self.log.notice("Automatic +1 GB button clicked; \(reason, privacy: .public)")
                 self.schedule(0.9) { [weak self] in self?.followRenewal(id) }
             } else if result?.state == "notOpened" || result?.state == "loading" {
+                self.log.notice("Automatic +1 GB skipped: \(reason, privacy: .public)")
                 defaults.removeObject(forKey: "verification") // The page explicitly reported no click.
                 self.autoBusy = false
                 self.scheduleNext(25)
@@ -407,6 +414,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         scan("confirm") { [weak self] response in
             guard let self, self.epoch == id, !self.sleeping else { return }
             if response?.state == "submitted" {
+                self.log.notice("Automatic confirmation of free 1 GB clicked")
                 self.checkRenewalReading(id)
             } else if response?.state == "noDialog" || response?.state == "unverified" {
                 if attempt < 4 {
@@ -671,11 +679,11 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
 
     private func finishAutomaticTest(_ value: Reading) {
         web.evaluateJavaScript("window.bookingClicks") { [self] clicks, _ in
-            let passed = (clicks as? Int) == 1 && value.display == "1.9 GB" &&
+            let passed = (clicks as? Int) == 1 && value.display == "1.3 GB" &&
                 verification == nil && defaults.object(forKey: "lastRenewal") is Date
             if let testSuite { defaults.removePersistentDomain(forName: testSuite) }
             if passed {
-                print("PASS: the background monitor autonomously clicked once, verified 906 MB → 1.9 GB, and cleared the booking lock.")
+                print("PASS: the background monitor autonomously clicked once, verified 302 MB → 1.3 GB, and cleared the booking lock.")
                 exit(0)
             }
             fputs("FAIL: automatic booking state or click count did not match\n", stderr)
