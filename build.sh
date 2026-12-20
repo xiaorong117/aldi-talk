@@ -14,6 +14,7 @@ codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 if [[ "${ALDI_SELF_TEST:-0}" == 1 ]]; then
   "$bundle/Contents/MacOS/ALDITalkMonitor" --self-test
+  "$bundle/Contents/MacOS/ALDITalkMonitor" --self-test-automation
 fi
 destination="$target/ALDI TALK 流量.app"
 if [[ -e "$destination" ]]; then

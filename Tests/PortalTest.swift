@@ -129,3 +129,29 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
         runNext()
     }
 }
+
+let automaticFixture = """
+<!doctype html>
+<meta charset="utf-8">
+<style>button { width:80px; height:36px; }</style>
+<main>
+  <div class="carousel">
+    <section>
+      <h3 id="domestic">906 MB</h3>
+      <button>Inland</button>
+      <button id="booking">+1 GB</button>
+    </section>
+    <section><h3>16,8 GB</h3><button>Roaming EU</button></section>
+  </div>
+</main>
+<script>
+window.bookingClicks = 0;
+document.querySelector('#booking').onclick = () => {
+    window.bookingClicks++;
+    setTimeout(() => {
+        document.querySelector('#domestic').textContent = '1,9 GB';
+        document.querySelector('#booking').setAttribute('inverse', '');
+    }, 75);
+};
+</script>
+"""

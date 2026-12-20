@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import ServiceManagement
 import UserNotifications
 import WebKit
@@ -8,7 +9,6 @@ private let trustedHosts: Set<String> = [
     "www.alditalk-kundenportal.de", "alditalk-kundenportal.de", "login.alditalk-kundenbetreuung.de"
 ]
 private let world = WKContentWorld.defaultClient
-private let defaults = UserDefaults.standard
 
 struct Reading: Decodable {
     let state: String
@@ -18,13 +18,15 @@ struct Reading: Decodable {
 }
 
 @MainActor
-func makeWebView() -> WKWebView {
+func makeWebView(persistent: Bool = true, monitor: Bool = true) -> WKWebView {
     let cfg = WKWebViewConfiguration()
-    cfg.websiteDataStore = .default()
-    let file = Bundle.main.url(forResource: "portal", withExtension: "js")!
-    let js = try! String(contentsOf: file, encoding: .utf8)
-    cfg.userContentController.addUserScript(WKUserScript(
-        source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
+    cfg.websiteDataStore = persistent ? .default() : .nonPersistent()
+    if monitor {
+        let file = Bundle.main.url(forResource: "portal", withExtension: "js")!
+        let js = try! String(contentsOf: file, encoding: .utf8)
+        cfg.userContentController.addUserScript(WKUserScript(
+            source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
+    }
     let web = WKWebView(frame: .zero, configuration: cfg)
     web.allowsBackForwardNavigationGestures = false
     return web
@@ -47,7 +49,13 @@ func inspect(_ web: WKWebView, _ action: String, fixture: Bool = false,
 
 @MainActor
 private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
-    private let web = makeWebView()
+    private let web: WKWebView
+    private lazy var portalWeb = makeWebView(persistent: fixture == nil, monitor: false)
+    private let defaults: UserDefaults
+    private let fixture: String?
+    private let testSuite: String?
+    private var workerWindow: NSWindow!
+    private let log = Logger(subsystem: "local.rong.alditalk.monitor", category: "background")
     private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private let headline = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -56,7 +64,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     private let renewItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let renewalHistoryItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private lazy var refreshItem = command("立即刷新", #selector(refreshNow), "r")
-    private lazy var hidePortalItem = command("收起门户，继续后台监控", #selector(hidePortal))
+    private lazy var hidePortalItem = command("收起门户窗口", #selector(hidePortal))
     private lazy var pauseItem = command("暂停监控", #selector(togglePause))
     private lazy var autoItem = command("自动续免费 1 GB", #selector(toggleAuto))
     private lazy var warnItem = command("登录失效时通知我", #selector(toggleNotifications))
@@ -79,6 +87,25 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     private var automatic: Bool { defaults.bool(forKey: "automatic") }
     private var verification: [String: Double]? { defaults.dictionary(forKey: "verification") as? [String: Double] }
 
+    init(fixture: String? = nil) {
+        self.fixture = fixture
+        web = makeWebView(persistent: fixture == nil)
+        if fixture != nil {
+            let suite = "local.rong.alditalk.test." + UUID().uuidString
+            testSuite = suite
+            defaults = UserDefaults(suiteName: suite)!
+            defaults.set(true, forKey: "automatic")
+        } else {
+            testSuite = nil
+            defaults = .standard
+        }
+        super.init()
+    }
+
+    private func scan(_ action: String, _ result: @escaping (Reading?) -> Void) {
+        inspect(web, action, fixture: fixture != nil, result)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 735),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -87,10 +114,16 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         window.minSize = NSSize(width: 520, height: 420)
         window.isReleasedWhenClosed = false
         window.delegate = self
-        web.navigationDelegate = self
-        web.uiDelegate = self
-        window.contentView = web
+        portalWeb.navigationDelegate = self
+        portalWeb.uiDelegate = self
+        window.contentView = portalWeb
         window.center()
+        // The worker never comes onscreen and is never the user's login window.
+        workerWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 735),
+                                styleMask: [.borderless], backing: .buffered, defer: false)
+        workerWindow.isReleasedWhenClosed = false
+        workerWindow.contentView = web
+        web.navigationDelegate = self
 
         status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         status.menu = menu
@@ -105,6 +138,15 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         [autoItem, warnItem, startupItem].forEach { menu.addItem($0) }
         menu.addItem(.separator())
         menu.addItem(command("退出 ALDI TALK 流量", #selector(quit), "q"))
+
+        if fixture != nil {
+            _ = Timer.scheduledTimer(withTimeInterval: 22, repeats: false) { _ in
+                fputs("FAIL: automatic run did not verify a booking\n", stderr)
+                exit(1)
+            }
+            refresh()
+            return
+        }
 
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
@@ -150,8 +192,6 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             renewItem.title = "自动续：等待登录"
         } else if paused {
             renewItem.title = "自动续：随监控暂停"
-        } else if window.isVisible {
-            renewItem.title = "自动续：收起门户后继续"
         } else if let gb = reading?.gb {
             if gb >= 1 { renewItem.title = "自动续：等待流量低于 1 GB" }
             else if reading?.eligible != true { renewItem.title = "自动续：等待官网 +1 GB 按钮可用" }
@@ -188,9 +228,13 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     private func refresh(force: Bool = false) {
-        guard !sleeping, !autoBusy, force || (!paused && !window.isVisible) else { return }
+        guard !sleeping, !autoBusy, force || !paused else { return }
         guard !web.isLoading else { return }
         invalidateWork()
+        if let fixture {
+            pendingNavigation = web.loadHTMLString(fixture, baseURL: nil)
+            return
+        }
         var parts = URLComponents(url: portal, resolvingAgainstBaseURL: false)!
         parts.queryItems = [URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))]
         let request = URLRequest(url: parts.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
@@ -211,7 +255,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     private func retrySlowly(_ text: String) {
         autoBusy = false
         set(paused ? "paused" : "error", paused ? "监控已暂停" : text)
-        if !window.isVisible { schedule(90) { [weak self] in self?.refresh() } }
+        scheduleNext(90)
     }
 
     private func loginNeeded() {
@@ -220,11 +264,14 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             notify("ALDI TALK 登录已过期", "点击通知，重新登录后会继续监控。", id: "aldi-login")
         }
         loginAlerted = true
+        // Retry if the session changed outside this window. A sign-in in this app also
+        // triggers a check from the portal's navigation delegate.
+        scheduleNext(120)
     }
 
     private func poll(_ id: Int, attempt: Int = 0) {
         guard epoch == id, !sleeping else { return }
-        inspect(web, "read") { [weak self] r in
+        scan("read") { [weak self] r in
             guard let self, self.epoch == id, !self.sleeping else { return }
             switch r?.state {
             case "login":
@@ -246,7 +293,10 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         reading = value
         lastChecked = Date()
         loginAlerted = false
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["aldi-login"])
+        if fixture == nil {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["aldi-login"])
+            log.notice("Domestic reading updated; automatic=\(self.automatic) portalVisible=\(self.window.isVisible) candidate=\(value.eligible == true)")
+        }
 
         if let verify = verification, let previous = verify["baseline"], let time = verify["time"] {
             if let current = value.gb, current >= previous + 0.5 {
@@ -255,6 +305,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
                 holdUntil = Date().addingTimeInterval(60)
                 autoReview = nil
                 notify("ALDI TALK 已续 1 GB", "当前德国境内剩余 \(value.display ?? "—")。", id: "aldi-renewed")
+                if testSuite != nil { finishAutomaticTest(value); return }
             } else if Date().timeIntervalSince1970 - time >= 180 {
                 defaults.set(false, forKey: "automatic")
                 autoReview = "续流量结果待核对，自动续已暂停"
@@ -272,8 +323,8 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             scheduleNext((value.gb ?? 100) < 1.20 ? 25 : 120)
             return
         }
-        set(paused ? "paused" : "ready", paused ? "监控已暂停" : window.isVisible ? "门户打开 · 后台刷新暂缓" : "流量监控中")
-        if automatic, !paused, !window.isVisible, !autoBusy, Date() >= holdUntil,
+        set(paused ? "paused" : "ready", paused ? "监控已暂停" : "流量监控中")
+        if automatic, !paused, !autoBusy, Date() >= holdUntil,
            let gb = value.gb, gb < 1, value.eligible == true {
             attemptRenewal(id, baseline: gb)
         } else {
@@ -282,7 +333,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     private func scheduleNext(_ delay: TimeInterval) {
-        guard !window.isVisible, !paused else { return }
+        guard !paused else { return }
         schedule(delay) { [weak self] in self?.refresh() }
     }
 
@@ -291,7 +342,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         // The first click can book 1 GB without a modal. Lock before sending it.
         defaults.set(["baseline": baseline, "time": Date().timeIntervalSince1970], forKey: "verification")
         render()
-        inspect(web, "open") { [weak self] result in
+        scan("open") { [weak self] result in
             guard let self, self.epoch == id, !self.sleeping else { return }
             if result?.state == "opened" {
                 self.schedule(0.9) { [weak self] in self?.followRenewal(id) }
@@ -309,11 +360,11 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
 
     private func followRenewal(_ id: Int, attempt: Int = 0) {
         guard epoch == id, !sleeping else { return }
-        guard automatic, !paused, !window.isVisible else {
+        guard automatic, !paused else {
             checkRenewalReading(id)
             return
         }
-        inspect(web, "confirm") { [weak self] response in
+        scan("confirm") { [weak self] response in
             guard let self, self.epoch == id, !self.sleeping else { return }
             if response?.state == "submitted" {
                 self.checkRenewalReading(id)
@@ -334,7 +385,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     private func checkRenewalReading(_ id: Int) {
         autoBusy = false
         set("working", "正在核对续流量是否到账…")
-        inspect(web, "read") { [weak self] result in
+        scan("read") { [weak self] result in
             guard let self, self.epoch == id, !self.sleeping else { return }
             if let result, result.state == "ok" {
                 self.use(result, id: id)
@@ -360,21 +411,24 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     @objc private func showPortal() {
-        if autoBusy { stopAuto("已暂停自动续，请查看官网") }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if web.url == nil && !web.isLoading { refresh(force: true) }
-        else { render() }
+        if !portalWeb.isLoading, portalWeb.url == nil || state == "login" {
+            portalWeb.load(URLRequest(url: portal, cachePolicy: .reloadIgnoringLocalCacheData))
+        }
+        render()
     }
 
     @objc private func togglePause() {
         defaults.set(!paused, forKey: "paused")
         timer?.invalidate()
         if paused {
-            if autoBusy { stopAuto("已暂停自动续，请查看官网") }
+            if autoBusy {
+                // Keep the unresolved booking lock; pausing never permits a duplicate.
+                invalidateWork()
+                autoBusy = false
+            }
             set("paused", "监控已暂停")
-        } else if window.isVisible {
-            if !web.isLoading { poll(epoch) }
         } else {
             refresh(force: true)
         }
@@ -395,12 +449,11 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         autoReview = nil
-        // Explicit re-enable after manual review permits a new monitoring cycle.
-        defaults.removeObject(forKey: "verification")
+        // A pending booking must still be verified, even if the switch was toggled.
         defaults.set(true, forKey: "automatic")
         holdUntil = Date().addingTimeInterval(25)
         render()
-        if !window.isVisible { refresh() }
+        refresh()
     }
 
     @objc private func toggleNotifications() {
@@ -411,7 +464,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
             Task { @MainActor in
-                defaults.set(granted, forKey: "notifications")
+                self.defaults.set(granted, forKey: "notifications")
                 if !granted {
                     let alert = NSAlert()
                     alert.messageText = "未开启通知"
@@ -459,20 +512,18 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
 
     @objc private func willSleep() {
         sleeping = true
-        if autoBusy { stopAuto("Mac 睡眠中断了自动续，请检查官网") }
+        autoBusy = false
         invalidateWork()
         web.stopLoading()
     }
 
     @objc private func didWake() {
         sleeping = false
-        if window.isVisible { poll(epoch) }
-        else { scheduleNext(2) }
+        scheduleNext(2)
     }
 
     @objc private func hidePortal() {
         window.orderOut(nil)
-        if state != "login" { scheduleNext(2) }
         render()
     }
 
@@ -489,6 +540,10 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let url = action.request.url
+        if fixture != nil && webView === web && (url == nil || url?.absoluteString == "about:blank") {
+            decisionHandler(.allow)
+            return
+        }
         if action.targetFrame?.isMainFrame == false {
             decisionHandler(.allow)
             return
@@ -511,6 +566,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard webView === web else { return }
         if pendingNavigation !== navigation {
             if autoBusy {
                 if verification == nil { stopAuto("官网页面发生跳转，自动续已暂停") }
@@ -523,14 +579,22 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView !== web {
+            if let url = webView.url, let host = url.host {
+                window.title = "ALDI TALK · \(host)"
+                if host == portal.host, url.path.hasPrefix("/portal/auth/"), state == "login" {
+                    refresh()
+                }
+            }
+            return
+        }
         guard pendingNavigation === navigation else { return }
         deadline?.invalidate()
-        if let host = webView.url?.host { window.title = "ALDI TALK · \(host)" }
         poll(epoch)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-        if pendingNavigation === navigation {
+        if webView === web, pendingNavigation === navigation {
             deadline?.invalidate()
             retrySlowly("连接官网失败，稍后重试")
         }
@@ -541,15 +605,37 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === web else { return }
         invalidateWork()
         retrySlowly("官网页面已停止，稍后重试")
+    }
+
+    private func finishAutomaticTest(_ value: Reading) {
+        web.evaluateJavaScript("window.bookingClicks") { [self] clicks, _ in
+            let passed = (clicks as? Int) == 1 && value.display == "1.9 GB" &&
+                verification == nil && defaults.object(forKey: "lastRenewal") is Date
+            if let testSuite { defaults.removePersistentDomain(forName: testSuite) }
+            if passed {
+                print("PASS: the background monitor autonomously clicked once, verified 906 MB → 1.9 GB, and cleared the booking lock.")
+                exit(0)
+            }
+            fputs("FAIL: automatic booking state or click count did not match\n", stderr)
+            exit(1)
+        }
     }
 }
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let delegate: any NSApplicationDelegate = CommandLine.arguments.contains("--self-test") ? PortalTest() : Monitor()
+    let delegate: any NSApplicationDelegate
+    if CommandLine.arguments.contains("--self-test-automation") {
+        delegate = Monitor(fixture: automaticFixture)
+    } else if CommandLine.arguments.contains("--self-test") {
+        delegate = PortalTest()
+    } else {
+        delegate = Monitor()
+    }
     app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }
 }
