@@ -16,22 +16,21 @@ struct Reading: Decodable {
     let gb: Double?
     let eligible: Bool?
     let diagnostic: String?
+    let refreshSafe: Bool?
 }
 
 @MainActor
 func makeWebView(persistent: Bool = true, monitor: Bool = true) -> WKWebView {
     let cfg = WKWebViewConfiguration()
     cfg.websiteDataStore = persistent ? .default() : .nonPersistent()
-    if monitor {
-        if #available(macOS 14.0, *) {
-            // The account page populates its balance asynchronously after navigation.
-            cfg.preferences.inactiveSchedulingPolicy = .none
-        }
-        let file = Bundle.main.url(forResource: "portal", withExtension: "js")!
-        let js = try! String(contentsOf: file, encoding: .utf8)
-        cfg.userContentController.addUserScript(WKUserScript(
-            source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
+    if monitor, #available(macOS 14.0, *) {
+        // The account page populates its balance asynchronously after navigation.
+        cfg.preferences.inactiveSchedulingPolicy = .none
     }
+    let file = Bundle.main.url(forResource: "portal", withExtension: "js")!
+    let js = "globalThis.aldiCanBook = \(monitor);\n" + (try! String(contentsOf: file, encoding: .utf8))
+    cfg.userContentController.addUserScript(WKUserScript(
+        source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
     let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 735), configuration: cfg)
     web.allowsBackForwardNavigationGestures = false
     return web
@@ -81,6 +80,8 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
     private var pendingNavigation: WKNavigation?
     private var reading: Reading?
     private var lastChecked: Date?
+    private var portalSyncInFlight = false
+    private var lastPortalSync = Date.distantPast
     private var summary = "正在连接 ALDI TALK…"
     private var state = "working"
     private var sleeping = false
@@ -250,6 +251,18 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         pendingNavigation = nil
     }
 
+    private func overviewRequest() -> URLRequest {
+        var parts = URLComponents(url: portal, resolvingAgainstBaseURL: false)!
+        parts.queryItems = [URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))]
+        return URLRequest(url: parts.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+    }
+
+    private func isOverview(_ url: URL) -> Bool {
+        url.scheme == "https" && url.host == portal.host &&
+        url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ==
+            portal.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    }
+
     private func refresh(force: Bool = false) {
         guard !sleeping, !autoBusy, force || !paused else { return }
         guard !web.isLoading else { return }
@@ -258,11 +271,8 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
             pendingNavigation = web.loadHTMLString(fixture, baseURL: nil)
             return
         }
-        var parts = URLComponents(url: portal, resolvingAgainstBaseURL: false)!
-        parts.queryItems = [URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))]
-        let request = URLRequest(url: parts.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         set("working", "正在检查官网…")
-        pendingNavigation = web.load(request)
+        pendingNavigation = web.load(overviewRequest())
         let id = epoch
         deadline = Timer.scheduledTimer(withTimeInterval: 28, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -325,6 +335,7 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         if fixture == nil {
             UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["aldi-login"])
             log.notice("Domestic reading updated; automatic=\(self.automatic) portalVisible=\(self.window.isVisible) candidate=\(value.eligible == true)")
+            syncOpenOverview()
         }
 
         if let verify = verification, let previous = verify["baseline"], let time = verify["time"] {
@@ -439,11 +450,30 @@ private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelega
         refresh(force: true)
     }
 
+    private func syncOpenOverview() {
+        guard window.isVisible, !portalWeb.isLoading, !portalSyncInFlight,
+              Date().timeIntervalSince(lastPortalSync) >= 8,
+              let url = portalWeb.url, isOverview(url), let target = reading?.display else { return }
+        portalSyncInFlight = true
+        inspect(portalWeb, "read") { [weak self] page in
+            guard let self else { return }
+            self.portalSyncInFlight = false
+            guard self.window.isVisible, !self.portalWeb.isLoading, self.portalWeb.url == url,
+                  self.reading?.display == target, page?.state == "ok",
+                  page?.refreshSafe == true, page?.display != target else { return }
+            self.lastPortalSync = Date()
+            self.log.notice("Refreshing an open overview that still shows an older reading")
+            self.portalWeb.load(self.overviewRequest())
+        }
+    }
+
     @objc private func showPortal() {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
-        if !portalWeb.isLoading, portalWeb.url == nil || state == "login" {
-            portalWeb.load(URLRequest(url: portal, cachePolicy: .reloadIgnoringLocalCacheData))
+        if portalWeb.url == nil && !portalWeb.isLoading {
+            portalWeb.load(overviewRequest())
+        } else {
+            syncOpenOverview()
         }
         render()
     }

@@ -100,6 +100,7 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
             require(reading?.state == "ok", "no data reading")
             require(reading?.display == s.unit, "wrong reading")
             require(reading?.eligible == !s.disabled, "wrong eligibility")
+            require(reading?.refreshSafe == true, "an idle overview could not refresh")
             inspect(web, "open", fixture: true) { [self] action in
                 require(action?.state == (s.disabled ? "notOpened" : "opened"), "unexpected open")
                 inspect(web, "confirm", fixture: true) { [self] confirm in
@@ -110,6 +111,7 @@ final class PortalTest: NSObject, NSApplicationDelegate, WKNavigationDelegate {
                             require(retry?.state == "notOpened", "second booking allowed")
                             inspect(web, "read", fixture: true) { [self] after in
                                 require(after?.display == (s.next == "noDialog" ? "1.9 GB" : s.unit), "post-click data mismatch")
+                                require(after?.refreshSafe == (s.next != "unverified"), "overview refresh failed to respect the open confirmation dialog")
                                 web.evaluateJavaScript("[window.opens, window.confirms]") { [self] value, _ in
                                     let clicks = value as? [Int]
                                     require(clicks == [s.disabled ? 0 : 1, s.next == "submitted" ? 1 : 0], "unexpected click count")

@@ -112,6 +112,13 @@
     return [...new Set(valid)];
   }
 
+  function refreshSafe(elements) {
+    if (elements.some(e => e.matches(dialogs) && visible(e))) return false;
+    let active = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    return !active?.matches('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
+  }
+
   let opened = false;
   let submitted = false;
   globalThis.aldiPage = (action, fixture = false) => {
@@ -121,6 +128,7 @@
         /\/(?:login|anmelden|signin)(?:\/|$)/iu.test(location.pathname))) return {state: 'login'};
     if (!fixture && (host !== 'www.alditalk-kundenportal.de' ||
         !/^\/portal\/auth\/uebersicht(?:\/|$)/iu.test(location.pathname))) return {state: 'unknown'};
+    if (globalThis.aldiCanBook !== true && action !== 'read') return {state: 'unverified'};
     const els = all();
     if (action === 'confirm') {
       if (!opened || submitted) return {state: 'unverified'};
@@ -146,6 +154,6 @@
       return {state: 'opened'};
     }
     if (action === 'open') return {state: 'notOpened'};
-    return {state: 'ok', ...result.amount, eligible: buttons.length === 1};
+    return {state: 'ok', ...result.amount, eligible: buttons.length === 1, refreshSafe: refreshSafe(els)};
   };
 })();
