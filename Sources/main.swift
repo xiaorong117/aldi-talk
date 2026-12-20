@@ -1,0 +1,515 @@
+import AppKit
+import ServiceManagement
+import UserNotifications
+import WebKit
+
+private let portal = URL(string: "https://www.alditalk-kundenportal.de/portal/auth/uebersicht/")!
+private let trustedHosts: Set<String> = [
+    "www.alditalk-kundenportal.de", "alditalk-kundenportal.de", "login.alditalk-kundenbetreuung.de"
+]
+private let world = WKContentWorld.defaultClient
+private let defaults = UserDefaults.standard
+
+struct Reading: Decodable {
+    let state: String
+    let display: String?
+    let gb: Double?
+    let eligible: Bool?
+}
+
+@MainActor
+func makeWebView() -> WKWebView {
+    let cfg = WKWebViewConfiguration()
+    cfg.websiteDataStore = .default()
+    let file = Bundle.main.url(forResource: "portal", withExtension: "js")!
+    let js = try! String(contentsOf: file, encoding: .utf8)
+    cfg.userContentController.addUserScript(WKUserScript(
+        source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
+    let web = WKWebView(frame: .zero, configuration: cfg)
+    web.allowsBackForwardNavigationGestures = false
+    return web
+}
+
+@MainActor
+func inspect(_ web: WKWebView, _ action: String, fixture: Bool = false,
+                     _ result: @escaping (Reading?) -> Void) {
+    web.callAsyncJavaScript("return globalThis.aldiPage?.(action, fixture)",
+                            arguments: ["action": action, "fixture": fixture],
+                            in: nil, in: world) { response in
+        if let obj = try? response.get(), JSONSerialization.isValidJSONObject(obj),
+           let data = try? JSONSerialization.data(withJSONObject: obj) {
+            result(try? JSONDecoder().decode(Reading.self, from: data))
+        } else {
+            result(nil)
+        }
+    }
+}
+
+@MainActor
+private final class Monitor: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
+    private let web = makeWebView()
+    private lazy var status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let menu = NSMenu()
+    private let headline = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let activity = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let lastItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let renewItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private lazy var refreshItem = command("立即刷新", #selector(refreshNow), "r")
+    private lazy var pauseItem = command("暂停监控", #selector(togglePause))
+    private lazy var autoItem = command("自动续免费 1 GB", #selector(toggleAuto))
+    private lazy var warnItem = command("登录失效时通知我", #selector(toggleNotifications))
+    private lazy var startupItem = command("随 Mac 登录启动", #selector(toggleStartup))
+    private var window: NSWindow!
+    private var timer: Timer?
+    private var deadline: Timer?
+    private var epoch = 0
+    private var pendingNavigation: WKNavigation?
+    private var reading: Reading?
+    private var lastChecked: Date?
+    private var summary = "正在连接 ALDI TALK…"
+    private var state = "working"
+    private var sleeping = false
+    private var loginAlerted = false
+    private var autoBusy = false
+    private var autoReview: String?
+    private var holdUntil = Date.distantPast
+    private var paused: Bool { defaults.bool(forKey: "paused") }
+    private var automatic: Bool { defaults.bool(forKey: "automatic") }
+    private var verification: [String: Double]? { defaults.dictionary(forKey: "verification") as? [String: Double] }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 735),
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        window.title = "ALDI TALK · 官方门户"
+        window.minSize = NSSize(width: 520, height: 420)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        window.contentView = web
+        window.center()
+
+        status.button?.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        status.menu = menu
+        menu.autoenablesItems = false
+        [headline, activity, lastItem, renewItem].forEach { $0.isEnabled = false; menu.addItem($0) }
+        menu.addItem(.separator())
+        menu.addItem(refreshItem)
+        menu.addItem(command("打开门户 / 登录…", #selector(showPortal), "o"))
+        menu.addItem(pauseItem)
+        menu.addItem(.separator())
+        [autoItem, warnItem, startupItem].forEach { menu.addItem($0) }
+        menu.addItem(.separator())
+        menu.addItem(command("退出 ALDI TALK 流量", #selector(quit), "q"))
+
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        UNUserNotificationCenter.current().delegate = self
+
+        if paused { set("paused", "监控已暂停") }
+        else { refresh() }
+    }
+
+    private func command(_ title: String, _ action: Selector, _ key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        return item
+    }
+
+    private func set(_ state: String, _ summary: String) {
+        self.state = state
+        self.summary = summary
+        render()
+    }
+
+    private func render() {
+        let amount = reading?.display
+        let nowFresh = state == "ready" || state == "working"
+        switch state {
+        case "login": status.button?.title = "ALDI 登录"
+        case "paused": status.button?.title = "ALDI 暂停"
+        case "review": status.button?.title = "ALDI 检查"
+        default: status.button?.title = "ALDI " + (amount.map { nowFresh ? $0 : "~\($0)" } ?? "…")
+        }
+        status.button?.toolTip = summary
+        headline.title = amount.map { "德国境内剩余：\($0)" } ?? "德国境内剩余：—"
+        activity.title = summary
+        lastItem.title = lastChecked.map { "上次读数：" + $0.formatted(date: .omitted, time: .standard) } ?? "上次读数：—"
+        if let review = autoReview {
+            renewItem.title = review
+        } else if verification != nil {
+            renewItem.title = "已提交续流量请求，正在核对"
+        } else if let last = defaults.object(forKey: "lastRenewal") as? Date {
+            renewItem.title = "上次确认续流量：" + last.formatted(date: .abbreviated, time: .shortened)
+        }
+        renewItem.isHidden = autoReview == nil && verification == nil && defaults.object(forKey: "lastRenewal") == nil
+        refreshItem.isEnabled = !autoBusy
+        pauseItem.title = paused ? "恢复监控" : "暂停监控"
+        autoItem.state = automatic ? .on : .off
+        warnItem.state = defaults.bool(forKey: "notifications") ? .on : .off
+        startupItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    private func schedule(_ delay: TimeInterval, _ job: @escaping @MainActor () -> Void) {
+        timer?.invalidate()
+        let next = Timer(timeInterval: delay, repeats: false) { _ in
+            MainActor.assumeIsolated { job() }
+        }
+        next.tolerance = min(3, max(0.1, delay / 10))
+        timer = next
+        RunLoop.main.add(next, forMode: .common)
+    }
+
+    private func invalidateWork() {
+        epoch += 1
+        timer?.invalidate()
+        deadline?.invalidate()
+        pendingNavigation = nil
+    }
+
+    private func refresh(force: Bool = false) {
+        guard !sleeping, !autoBusy, force || (!paused && !window.isVisible) else { return }
+        guard !web.isLoading else { return }
+        invalidateWork()
+        var parts = URLComponents(url: portal, resolvingAgainstBaseURL: false)!
+        parts.queryItems = [URLQueryItem(name: "_t", value: String(Int64(Date().timeIntervalSince1970 * 1000)))]
+        let request = URLRequest(url: parts.url!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        set("working", "正在检查官网…")
+        pendingNavigation = web.load(request)
+        let id = epoch
+        deadline = Timer.scheduledTimer(withTimeInterval: 28, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.epoch == id, self.web.isLoading else { return }
+                self.invalidateWork()
+                self.web.stopLoading()
+                self.retrySlowly("官网响应较慢")
+            }
+        }
+        render()
+    }
+
+    private func retrySlowly(_ text: String) {
+        autoBusy = false
+        set(paused ? "paused" : "error", paused ? "监控已暂停" : text)
+        if !window.isVisible { schedule(90) { [weak self] in self?.refresh() } }
+    }
+
+    private func loginNeeded() {
+        set("login", "请在官方门户登录")
+        if !loginAlerted {
+            notify("ALDI TALK 登录已过期", "点击通知，重新登录后会继续监控。", id: "aldi-login")
+        }
+        loginAlerted = true
+    }
+
+    private func poll(_ id: Int, attempt: Int = 0) {
+        guard epoch == id, !sleeping else { return }
+        inspect(web, "read") { [weak self] r in
+            guard let self, self.epoch == id, !self.sleeping else { return }
+            switch r?.state {
+            case "login":
+                self.loginNeeded()
+            case "ok":
+                guard let r else { return }
+                self.use(r, id: id)
+            default:
+                if attempt < 12 {
+                    self.schedule(1.25) { [weak self] in self?.poll(id, attempt: attempt + 1) }
+                } else {
+                    self.retrySlowly("暂未读到境内流量，请打开门户查看")
+                }
+            }
+        }
+    }
+
+    private func use(_ value: Reading, id: Int) {
+        reading = value
+        lastChecked = Date()
+        loginAlerted = false
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["aldi-login"])
+
+        if let verify = verification, let previous = verify["baseline"], let time = verify["time"] {
+            if let current = value.gb, current >= previous + 0.5 {
+                defaults.removeObject(forKey: "verification")
+                defaults.set(Date(), forKey: "lastRenewal")
+                holdUntil = Date().addingTimeInterval(60)
+                autoReview = nil
+                notify("ALDI TALK 已续 1 GB", "当前德国境内剩余 \(value.display ?? "—")。", id: "aldi-renewed")
+            } else if Date().timeIntervalSince1970 - time >= 180 {
+                defaults.set(false, forKey: "automatic")
+                autoReview = "续流量结果待核对，自动续已暂停"
+                defaults.removeObject(forKey: "verification")
+                notify("ALDI TALK 自动续已暂停", autoReview!, id: "aldi-review")
+            } else {
+                set("working", "等待官网更新流量读数…")
+                scheduleNext(25)
+                return
+            }
+        }
+
+        if let _ = autoReview {
+            set(paused ? "paused" : "ready", paused ? "监控已暂停" : "流量监控中 · 自动续已暂停")
+            scheduleNext((value.gb ?? 100) < 1.20 ? 25 : 120)
+            return
+        }
+        set(paused ? "paused" : "ready", paused ? "监控已暂停" : "流量监控中")
+        if automatic, !paused, !window.isVisible, !autoBusy, Date() >= holdUntil,
+           let gb = value.gb, gb < 1, value.eligible == true {
+            attemptRenewal(id, baseline: gb)
+        } else {
+            scheduleNext((value.gb ?? 100) < 1.20 ? 25 : 120)
+        }
+    }
+
+    private func scheduleNext(_ delay: TimeInterval) {
+        guard !window.isVisible, !paused else { return }
+        schedule(delay) { [weak self] in self?.refresh() }
+    }
+
+    private func attemptRenewal(_ id: Int, baseline: Double) {
+        autoBusy = true
+        render()
+        inspect(web, "open") { [weak self] result in
+            guard let self, self.epoch == id, !self.sleeping else { return }
+            if result?.state == "opened" {
+                self.schedule(0.8) { [weak self] in self?.confirm(id, baseline: baseline) }
+            } else {
+                self.autoBusy = false
+                self.scheduleNext(25)
+                self.render()
+            }
+        }
+    }
+
+    private func confirm(_ id: Int, baseline: Double, attempt: Int = 0) {
+        guard epoch == id, !sleeping else { return }
+        guard automatic, !paused, !window.isVisible else {
+            stopAuto("自动续已暂停，请查看官网")
+            return
+        }
+        // Persist uncertainty before a click can happen, including a crash or network interruption.
+        defaults.set(["baseline": baseline, "time": Date().timeIntervalSince1970], forKey: "verification")
+        inspect(web, "confirm") { [weak self] response in
+            guard let self, self.epoch == id, !self.sleeping else { return }
+            if response?.state == "submitted" {
+                self.autoBusy = false
+                self.set("working", "已提交，等待官网更新…")
+                self.scheduleNext(18)
+            } else if response?.state == "unverified" {
+                defaults.removeObject(forKey: "verification") // JS explicitly reported no click.
+                if attempt < 5 {
+                    self.schedule(0.65) { [weak self] in self?.confirm(id, baseline: baseline, attempt: attempt + 1) }
+                } else {
+                    self.stopAuto("未识别到免费 1 GB 确认框")
+                }
+            } else {
+                self.stopAuto("续流量操作结果待核对")
+            }
+        }
+    }
+
+    private func stopAuto(_ message: String) {
+        invalidateWork()
+        autoBusy = false
+        defaults.set(false, forKey: "automatic")
+        autoReview = message
+        set("review", "请打开门户检查")
+        notify("ALDI TALK 自动续已暂停", message, id: "aldi-review")
+        scheduleNext(verification == nil ? 90 : 25)
+    }
+
+    @objc private func refreshNow() {
+        if web.isLoading { invalidateWork(); web.stopLoading() }
+        refresh(force: true)
+    }
+
+    @objc private func showPortal() {
+        if autoBusy { stopAuto("已暂停自动续，请查看官网") }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        if web.url == nil && !web.isLoading { refresh(force: true) }
+    }
+
+    @objc private func togglePause() {
+        defaults.set(!paused, forKey: "paused")
+        timer?.invalidate()
+        if paused {
+            if autoBusy { stopAuto("已暂停自动续，请查看官网") }
+            set("paused", "监控已暂停")
+        } else if window.isVisible {
+            if !web.isLoading { poll(epoch) }
+        } else {
+            refresh(force: true)
+        }
+    }
+
+    @objc private func toggleAuto() {
+        if automatic {
+            defaults.set(false, forKey: "automatic")
+            if autoBusy { stopAuto("已关闭自动续，请查看官网") }
+            render()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "开启自动续免费 1 GB？"
+        alert.informativeText = "请先关闭 Edge 中这张卡的自动续脚本。此应用只会在德国境内流量低于 1 GB 且官网明确显示免费时尝试续流量。"
+        alert.addButton(withTitle: "开启")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        autoReview = nil
+        // Explicit re-enable after manual review permits a new monitoring cycle.
+        defaults.removeObject(forKey: "verification")
+        defaults.set(true, forKey: "automatic")
+        holdUntil = Date().addingTimeInterval(25)
+        render()
+        if !window.isVisible { refresh() }
+    }
+
+    @objc private func toggleNotifications() {
+        if defaults.bool(forKey: "notifications") {
+            defaults.set(false, forKey: "notifications")
+            render()
+            return
+        }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            Task { @MainActor in
+                defaults.set(granted, forKey: "notifications")
+                if !granted {
+                    let alert = NSAlert()
+                    alert.messageText = "未开启通知"
+                    alert.informativeText = "可在「系统设置 → 通知 → ALDI TALK 流量」里允许通知，然后再勾选此项。"
+                    NSApp.activate(ignoringOtherApps: true)
+                    alert.runModal()
+                }
+                self.render()
+            }
+        }
+    }
+
+    private func notify(_ title: String, _ text: String, id: String) {
+        guard defaults.bool(forKey: "notifications") else { return }
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = text
+        c.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        await showPortal()
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+         willPresent notification: UNNotification) async -> UNNotificationPresentationOptions { [.banner, .sound] }
+
+    @objc private func toggleStartup() {
+        do {
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
+            else { try SMAppService.mainApp.register() }
+            if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法更改登录时启动"
+            alert.informativeText = "请在「系统设置 → 通用 → 登录项与扩展」中检查。"
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+        }
+        render()
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func willSleep() {
+        sleeping = true
+        if autoBusy { stopAuto("Mac 睡眠中断了自动续，请检查官网") }
+        invalidateWork()
+        web.stopLoading()
+    }
+
+    @objc private func didWake() {
+        sleeping = false
+        if window.isVisible { poll(epoch) }
+        else { scheduleNext(2) }
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender.orderOut(nil)
+        if state != "login" { scheduleNext(2) }
+        return false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPortal()
+        return true
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let url = action.request.url
+        if action.targetFrame?.isMainFrame == false {
+            decisionHandler(.allow)
+            return
+        }
+        guard let url, url.scheme == "https", url.port == nil || url.port == 443,
+              url.user == nil, url.password == nil, let host = url.host, trustedHosts.contains(host) else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url,
+           url.scheme == "https", let host = url.host, trustedHosts.contains(host) {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if pendingNavigation !== navigation {
+            if autoBusy {
+                if verification == nil { stopAuto("官网页面发生跳转，自动续已暂停") }
+                else { autoBusy = false }
+            }
+            invalidateWork()
+            pendingNavigation = navigation
+        }
+        render()
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard pendingNavigation === navigation else { return }
+        deadline?.invalidate()
+        if let host = webView.url?.host { window.title = "ALDI TALK · \(host)" }
+        poll(epoch)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        if pendingNavigation === navigation {
+            deadline?.invalidate()
+            retrySlowly("连接官网失败，稍后重试")
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        self.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        invalidateWork()
+        retrySlowly("官网页面已停止，稍后重试")
+    }
+}
+
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let delegate: any NSApplicationDelegate = CommandLine.arguments.contains("--self-test") ? PortalTest() : Monitor()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }
+}
